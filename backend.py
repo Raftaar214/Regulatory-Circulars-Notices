@@ -406,11 +406,17 @@ def _notices_fetch(from_date: datetime.date, to_date: datetime.date) -> Optional
     # genuinely different notices: BSE bundles several press releases into one
     # daily PDF, so a company listing and an unrelated investor-caution notice
     # can share a link and only one of them would ever reach the page.
+    # Corporate actions also carry the action kind: a company can have two on
+    # one ex-date (Bosch, 23 Dec 2026: a 3:1 bonus and a 10-to-2 split), and
+    # those share a body, date, title and link, so without this only one of
+    # them would ever reach the page.
     deduplicated = []
     seen = set()
     for notice in all_rows:
         key = (notice.get("body"), notice.get("date"),
                notice.get("title"), notice.get("link"))
+        if notice.get("type") == "dividend":
+            key = key + (_action_kind(notice.get("subject")),)
         if key in seen:
             continue
         seen.add(key)
@@ -1583,6 +1589,43 @@ def fetch_nse_clearing(from_date: datetime.date, to_date: datetime.date) -> Dict
 from urllib.parse import quote
 
 
+def _action_kind(subject: Optional[str]) -> str:
+    """Short slug for the kind of corporate action, used in the row id.
+
+    A company can have two actions on one ex-date - Bosch had a 3:1 bonus and a
+    10-to-2 split both on 23 Dec 2026 - and an id of dividend-{symbol}-{date}
+    collided, so one silently overwrote the other.
+
+    Deliberately matched on the kind rather than the full text: NSE writes
+    "Face Value Split (Sub-Division) - From Rs 10/-..." where StockEdge writes
+    "Split From Rs. 10 To Rs. 2". Both reduce to `split`, so the same event
+    from either source still lands on one row, while a bonus and a split on the
+    same day stay apart.
+    """
+    t = (subject or "").lower()
+    if not t:
+        return "other"
+    if "bonus" in t:
+        return "bonus"
+    if "split" in t or "sub-division" in t or "subdivision" in t:
+        return "split"
+    if "consolidation" in t:
+        return "consolidation"
+    if "buy back" in t or "buyback" in t:
+        return "buyback"
+    if "rights" in t:
+        return "rights"
+    if "redemption" in t:
+        return "redemption"
+    if "interest" in t:
+        return "interest"
+    if "distribution" in t:
+        return "distribution"
+    if "dividend" in t:
+        return "dividend"
+    return "other"
+
+
 def _extract_dividend_amount(subject: str) -> Optional[float]:
     """Parse the per-share dividend amount (in ₹) from the subject text.
     Common formats: 'Rs 125/-', 'Rs.5.50', 'Re 1/-', 'Rs 0.50 Per Share'."""
@@ -1845,7 +1888,7 @@ def fetch_stockedge_corporate_actions(from_date: datetime.date,
             amount = _extract_dividend_amount(purpose)
             ltp = _stockedge_ltp(row.get("SecurityID"))
             out.append({
-                "id": f"dividend-{symbol}-{ex_date}",
+                "id": f"dividend-{symbol}-{ex_date}-{_action_kind(purpose)}",
                 "type": "dividend",
                 # Kept as NSE so the dividend view, its F&O filter and the id
                 # scheme behave identically; `source` records the origin.
@@ -1964,7 +2007,7 @@ def fetch_nse_corporate_actions(from_date: datetime.date,
             )
 
             notices.append({
-                "id": f"dividend-{symbol}-{ex_date}",
+                "id": f"dividend-{symbol}-{ex_date}-{_action_kind(row.get('subject'))}",
 
                 "type": "dividend",
 
