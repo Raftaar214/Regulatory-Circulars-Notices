@@ -729,10 +729,29 @@ def _run_summary_pass(notices: List[Dict]) -> Dict[str, int]:
                     item["summary_model"] = GEMINI_MODEL
                     item["summary_prompt_version"] = SUMMARY_PROMPT_VERSION
                     updated_notices.append(item)
-            
-            generated += len(result)
-            if updated_notices:
-                _notices_upsert(updated_notices)
+
+            # Count what was actually written, not what the model sent back.
+            # This used to be len(result), which counted ids the model returned
+            # even when they matched nothing in the chunk and were therefore
+            # never saved, and counted rows whose upsert then failed. A chunk
+            # the model answered only partially looked like a complete success,
+            # so the caller saw "N generated, 0 pending" over rows that still
+            # had no summary.
+            saved = _notices_upsert(updated_notices) if updated_notices else 0
+            generated += saved
+
+            omitted = [i["id"] for i in deep_chunk if i["id"] not in result]
+            unknown = [r for r in result if r not in {i["id"] for i in deep_chunk}]
+            if omitted:
+                logger.warning("Gemini returned no summary for %d of %d item(s) in this chunk; "
+                               "they stay pending for the next pass: %s",
+                               len(omitted), len(deep_chunk), omitted[:5])
+            if unknown:
+                logger.warning("Gemini returned %d id(s) that were not in the chunk and were "
+                               "discarded: %s", len(unknown), unknown[:5])
+            if updated_notices and saved < len(updated_notices):
+                logger.warning("Only %d of %d summaries were stored - the rest will be retried.",
+                               saved, len(updated_notices))
 
         time.sleep(SUMMARY_CHUNK_DELAY_SECONDS)
 
